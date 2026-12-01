@@ -101,3 +101,4 @@
 {"at": "2026-11-27T22:39:29.000412+00:00", "equity": 1979.08, "event": "market_closed", "hash": "6db40931337d3d601ff9322d3c0acf16a972c4ca4fda4486b015d3076632ba46", "previous": "2841e9eb8af5407282e7730abdef09c9587e725e290800f93955901ad5d4fd75"}
 {"at": "2026-11-27T23:35:32.063205+00:00", "equity": 1979.08, "event": "market_closed", "hash": "4774f9792cc5dc48f6270f9ddcda589b9ec937d9b0f986428c94a0bade00358d", "previous": "6db40931337d3d601ff9322d3c0acf16a972c4ca4fda4486b015d3076632ba46"}
 {"at": "2026-12-01T04:38:51.274738+00:00", "equity": 1979.5, "event": "market_closed", "hash": "eaf70e7259fdbd8f9add2ce67d103c0530e6aba252af56d996ada016e2f152db", "previous": "4774f9792cc5dc48f6270f9ddcda589b9ec937d9b0f986428c94a0bade00358d"}
+{"at": "2026-12-01T05:55:38.735749+00:00", "equity": 1979.49, "event": "market_closed", "hash": "72551b1bff533afc02b48dd0b86d4e27e7a4077cdb77a34cd0393083d960a729", "previous": "eaf70e7259fdbd8f9add2ce67d103c0530e6aba252af56d996ada016e2f152db"}
