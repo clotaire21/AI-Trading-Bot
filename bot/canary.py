@@ -31,6 +31,7 @@ CANARY_V2_ACTIVATION_PREDECESSORS = frozenset({
 # Explicit one-time path from the validated executor currently holding the
 # canary position. A later code change must name its own reviewed predecessor.
 CANARY_UPGRADE_PREDECESSORS = frozenset({
+    "fe529b43c45b02c1c063d26a4b6c7361d5e6055ec595690586e0ffa6752b1139",
     "31e357916a0bbb7df545fc07ff8296952474e5ba5c981ee5d8d17288f7440504",
     "b7054287c2e3e95fc203cca0adefbda0f2c7c50f93ece7c7632c693afdcf9a64",
     "6d9ecb3f89806d288c967d9e12af869d25db314591cc50d8768661a08c5e7ee1",
@@ -182,7 +183,8 @@ def migrate_canary(client, directory, main_directory):
         asset = client.asset(symbol)
         if not (asset.get("tradable") and asset.get("fractionable") and asset.get("status") == "active"):
             raise SafetyError("Canary asset eligibility changed")
-    proof.update(schema=2, at=now(), code_sha256=code_hash(), migrated_from=previous,
+    proof.update(schema=3 if proof.get("schema") == 3 else 2,
+                 at=now(), code_sha256=code_hash(), migrated_from=previous,
                  renewal="reviewed_code_upgrade_same_account_reconciled_read_only")
     if cash_rounding_adjustment:
         state["tracked_cash"] = cash
