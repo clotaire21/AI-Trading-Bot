@@ -285,4 +285,50 @@ class RunnerTests(unittest.TestCase):
         self.assertIsNone(load(self.directory / "state.json")["pending"])
 
 
+    def test_watchdog_calendar_backstop_without_market_history(self):
+        self.risk_state(99)
+        state = load(self.directory / "state.json")
+        state["entries"]["SPY"] = "2023-01-03 16:00:00+00:00"
+        atomic_json(self.directory / "state.json", state)
+        self.client.bars.side_effect = AssertionError("watchdog cannot depend on historical bars")
+        cycle(self.client, self.directory, self.policy, True, risk_only=True)
+        self.assertEqual(self.client.submit.call_args.args[0].side, "sell")
+        self.assertIn("SPY", load(self.directory / "state.json")["exit_due"])
+
+    def test_expired_sell_remains_due_and_retries_only_in_new_slot(self):
+        self.risk_state(95)
+        cycle(self.client, self.directory, self.policy, True, risk_only=True)
+        initial = self.client.submit.call_args.args[0]
+        pending = load(self.directory / "state.json")["pending"]
+        terminal = dict(client_order_id=pending["client_id"], symbol="SPY",
+                        side="sell", status="expired", filled_qty="0", filled_avg_price=None)
+        self.a.update(cash="1600", equity="2000")
+        self.client.positions.return_value = [dict(symbol="SPY", side="long", qty="4",
+            market_value="400", avg_entry_price="100", current_price="100")]
+        self.client.orders.side_effect = lambda status="open": [terminal] if status == "all" else []
+        cycle(self.client, self.directory, self.policy, True, risk_only=True)
+        self.assertEqual(self.client.submit.call_count, 1)
+        self.assertIsNone(load(self.directory / "state.json")["pending"])
+        self.assertIn("SPY", load(self.directory / "state.json")["exit_due"])
+        self.wall += timedelta(minutes=1)
+        self.mock_time.now.return_value = self.wall
+        cycle(self.client, self.directory, self.policy, True, risk_only=True)
+        retry = self.client.submit.call_args.args[0]
+        self.assertEqual(self.client.submit.call_count, 2)
+        self.assertNotEqual(initial.client_id, retry.client_id)
+        self.assertEqual((retry.symbol, retry.side), ("SPY", "sell"))
+
+    def test_rejected_sell_fails_closed_instead_of_resubmitting(self):
+        self.risk_state(95)
+        cycle(self.client, self.directory, self.policy, True, risk_only=True)
+        pending = load(self.directory / "state.json")["pending"]
+        terminal = dict(client_order_id=pending["client_id"], symbol="SPY",
+                        side="sell", status="rejected", filled_qty="0", filled_avg_price=None)
+        self.client.orders.side_effect = lambda status="open": [terminal] if status == "all" else []
+        with self.assertRaisesRegex(SafetyError, "Rejected exit requires review"):
+            cycle(self.client, self.directory, self.policy, True, risk_only=True)
+        self.assertEqual(self.client.submit.call_count, 1)
+        self.assertEqual(load(self.directory / "state.json")["pending"], pending)
+
+
 if __name__ == "__main__": unittest.main()
