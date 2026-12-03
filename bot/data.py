@@ -1,5 +1,6 @@
 from __future__ import annotations
 import hashlib
+import logging
 import pandas as pd
 import numpy as np
 from .config import SYMBOLS
@@ -49,6 +50,45 @@ def align(frames):
             raise ValueError("Missing or misaligned cross-symbol bars")
     return frames
 
+
+
+
+def align_completed(frames, cutoff, max_missing_fraction=0.02):
+    """Align only completed observed bars, with a bounded historical gap budget.
+
+    The newest two observed timestamps must be present in every symbol.
+    Historical gaps are not forward-filled. The live caller must still check
+    signal age; this helper does not attest that an entirely absent bar exists.
+    Strict align() remains unchanged for already-aligned/replayed inputs.
+    """
+    if set(frames) != set(SYMBOLS):
+        raise ValueError("Fixed universe required")
+    cutoff = pd.Timestamp(cutoff)
+    if cutoff.tzinfo is None:
+        raise ValueError("UTC-aware timestamps required")
+    completed = {}
+    for symbol in SYMBOLS:
+        frame = validate(frames[symbol])
+        completed[symbol] = validate(
+            frame.loc[frame.index + pd.Timedelta(hours=1) <= cutoff].copy())
+    union = completed[SYMBOLS[0]].index
+    common = union
+    for symbol in SYMBOLS[1:]:
+        union = union.union(completed[symbol].index)
+        common = common.intersection(completed[symbol].index)
+    if not len(common):
+        raise ValueError("No common completed timestamps")
+    missing = {s: len(union.difference(completed[s].index)) for s in SYMBOLS}
+    dropped = len(union.difference(common))
+    if dropped:
+        logging.getLogger(__name__).warning(
+            "Completed bar alignment: observed=%d common=%d missing=%s latest=%s",
+            len(union), len(common), missing, union[-1].isoformat())
+    if dropped / len(union) > max_missing_fraction:
+        raise ValueError("Completed cross-symbol missing-bar threshold exceeded")
+    if not union[-2:].isin(common).all():
+        raise ValueError("Missing recent completed cross-symbol bars")
+    return align({s: completed[s].loc[common].copy() for s in SYMBOLS})
 
 
 def align_research(frames, max_missing_fraction=0.05):

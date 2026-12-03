@@ -13,10 +13,10 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 from .alpaca import ReadOnlyPaper, ExecutionPaper, SafetyError
 from .config import LIMITS, SYMBOLS, PAPER_URL
-from .data import frames_from_bars, align
+from .data import frames_from_bars, align_completed
 from .risk import account_values, make_order, number
 from .state import atomic_json, append_event, code_hash, load, now
-from .strategies import signals, STRATEGIES
+from .strategies import signals, STRATEGIES, SHADOW_WARMUP, WARMUP
 from .provenance import check_research_evidence
 
 
@@ -28,6 +28,9 @@ FILL_CASH_RECONCILIATION_TOLERANCE = .03
 # The canary also demonstrated two one-cent deductions from fractional sell
 # proceeds. Only negative sell adjustments receive this extra allowance.
 SELL_CASH_RECONCILIATION_TOLERANCE = .05
+# Independent hard backstop when historical signal data are unavailable.
+# Normal execution still applies the existing 18 completed-bar hold limit.
+MAX_CALENDAR_HOLD = timedelta(days=7)
 
 
 def account_hash(account):
@@ -42,7 +45,7 @@ def probe(client, directory):
     flags = all(a.get("tradable") and a.get("fractionable") and a.get("status") == "active" for a in assets.values())
     start = (datetime.now(timezone.utc) - timedelta(days=15)).isoformat()
     end = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
-    bars = align(frames_from_bars(client.bars(start, end)))
+    bars = align_completed(frames_from_bars(client.bars(start, end)), end)
     report = {"at": now(), "endpoint": PAPER_URL, "read_only": True,
         "account_hash": account_hash(account), "cash_usd": cash, "equity_usd": equity,
         "positions_count": len(positions), "open_orders_count": len(orders),
@@ -132,6 +135,8 @@ def cycle(client, directory, policy, execute=False, gate=execution_gate, risk_on
         if not matching or matching[0]["status"] not in ("filled", "canceled", "expired", "rejected"):
             raise SafetyError("Pending/ambiguous order; reconcile before further submissions")
         order = matching[0]
+        if pending["side"] == "sell" and order["status"] == "rejected":
+            raise SafetyError("Rejected exit requires review before further submissions")
         filled = number(order.get("filled_qty", 0))
         if order.get("symbol") != pending["symbol"] or order.get("side") != pending["side"] or not 0 <= filled <= number(pending["qty"]):
             raise SafetyError("Unexpected order reconciliation fields")
@@ -165,6 +170,15 @@ def cycle(client, directory, policy, execute=False, gate=execution_gate, risk_on
             if pending["side"] == "buy":
                 state["entries"][pending["symbol"]] = pending["bar"]
         state["tracked_quantities"] = {p["symbol"]: p["qty"] for p in positions}
+        if pending["side"] == "sell":
+            exit_due = state.setdefault("exit_due", {})
+            if symbol in actual:
+                # A terminal expired/canceled or partial exit is not a new
+                # discretionary signal. Keep the obligation until flat.
+                exit_due[symbol] = "unfilled_exit"
+            else:
+                exit_due.pop(symbol, None)
+                state["entries"].pop(symbol, None)
         state["pending"] = None
         append_event(directory, {"event": "order_reconciled", "client_id": pending["client_id"],
                                   "status": order["status"], "filled_qty": filled,
@@ -190,6 +204,9 @@ def cycle(client, directory, policy, execute=False, gate=execution_gate, risk_on
         atomic_json(state_path, state)
         return
     state["drain_complete"] = False
+    exit_due = state.setdefault("exit_due", {})
+    if not isinstance(exit_due, dict) or not set(exit_due) <= set(observed):
+        raise SafetyError("Exit obligation does not match positions")
     today = clock_time.astimezone(ZoneInfo("America/New_York")).date().isoformat()
     if today != state["day"]:
         state.update(day=today, day_start=state.get("last_equity", equity), daily_halt=False, orders_today=0)
@@ -213,20 +230,30 @@ def cycle(client, directory, policy, execute=False, gate=execution_gate, risk_on
             current = number(position["current_price"])
             stop = current <= number(position["avg_entry_price"]) * (1 - LIMITS.stop_loss)
             over = portfolio_over or number(position["market_value"]) > budget_equity * position_fraction + 1
-            exit_required = state["halted"] or state["daily_halt"] or stop or over
+            if symbol not in state["entries"]:
+                raise SafetyError("Position missing entry journal")
+            entry = pd.Timestamp(state["entries"][symbol])
+            if entry.tzinfo is None or entry > pd.Timestamp(clock_time):
+                raise SafetyError("Invalid position entry time")
+            age_limit = pd.Timestamp(clock_time) - entry >= MAX_CALENDAR_HOLD
+            if state["halted"] or state["daily_halt"] or stop or over or age_limit:
+                exit_due.setdefault(symbol, "risk_or_calendar_exit")
+            exit_required = symbol in exit_due
             checks.append({"symbol": symbol, "current_price": current,
-                           "stop": stop, "position_cap": over,
+                           "stop": stop, "position_cap": over, "age_limit": age_limit,
                            "exit_required": exit_required})
             if exit_required:
-                # The timestamp makes each watchdog attempt idempotent while
-                # allowing a later slot to retry a terminal unfilled order.
+                # A new minute creates a new intent only after terminal reconciliation.
                 risk_slot = "risk-" + clock_time.replace(second=0, microsecond=0).isoformat()
-                candidates.append(make_order(symbol, "sell", current, position["qty"],
-                                             risk_slot, state["account_hash"], policy["strategy"]))
+                if state.get("last_exit_attempt", {}).get(symbol) != risk_slot:
+                    candidates.append(make_order(symbol, "sell", current, position["qty"],
+                                                 risk_slot, state["account_hash"], policy["strategy"]))
         append_event(directory, {"event": "risk_watch", "equity": equity,
                                  "checks": checks, "exit_candidates": len(candidates)})
+        atomic_json(state_path, state)
         if execute and candidates:
             order = candidates[0]
+            state.setdefault("last_exit_attempt", {})[order.symbol] = risk_slot
             intent = {"symbol": order.symbol, "side": order.side, "qty": str(order.qty),
                       "limit_price": str(order.limit_price), "client_id": order.client_id,
                       "bar": "risk-watch"}
@@ -238,12 +265,12 @@ def cycle(client, directory, policy, execute=False, gate=execution_gate, risk_on
             append_event(directory, {"event": "order_ack", "client_id": order.client_id,
                                       "status": response["status"]})
         return
-    bars = align(frames_from_bars(client.bars((wall - timedelta(days=20)).isoformat(),
-                                             (wall - timedelta(minutes=2)).isoformat())))
-    # Alpaca end is inclusive on bar start. Remove all incomplete clock hours.
-    bars = {s: f[f.index + pd.Timedelta(hours=1) <= pd.Timestamp(wall - timedelta(minutes=2))] for s, f in bars.items()}
+    cutoff = wall - timedelta(minutes=2)
+    bars = align_completed(frames_from_bars(client.bars(
+        (wall - timedelta(days=20)).isoformat(), cutoff.isoformat())), cutoff)
     index = bars["SPY"].index
-    if len(index) < 30:
+    warmup = WARMUP if strategy in STRATEGIES else SHADOW_WARMUP
+    if len(index) < warmup:
         raise SafetyError("Insufficient completed bars")
     latest = index[-1]
     age = (pd.Timestamp(wall) - latest - pd.Timedelta(hours=1)).total_seconds()
@@ -276,9 +303,10 @@ def cycle(client, directory, policy, execute=False, gate=execution_gate, risk_on
             held = sum(index > pd.Timestamp(state["entries"][s]))
             stop = number(p["current_price"]) <= number(p["avg_entry_price"]) * (1 - LIMITS.stop_loss)
             over = portfolio_over or number(p["market_value"]) > budget_equity * position_fraction + 1
-            if state["halted"] or state["daily_halt"] or stop or over or held >= LIMITS.max_hold_bars or bool(signal.exit):
+            if s in exit_due or state["halted"] or state["daily_halt"] or stop or over or held >= LIMITS.max_hold_bars or bool(signal.exit):
                 reason = "risk_exit" if state["halted"] or state["daily_halt"] or stop or over else "time_or_signal_exit"
-                order = make_order(s, "sell", price, p["qty"], bar, state["account_hash"], strategy)
+                exit_due.setdefault(s, reason)
+                order = make_order(s, "sell", number(p["current_price"]), p["qty"], bar, state["account_hash"], strategy)
             else:
                 reason = "hold"
         elif bool(signal.enter):
@@ -317,6 +345,9 @@ def cycle(client, directory, policy, execute=False, gate=execution_gate, risk_on
     # One POST per cycle, exits first. This prevents cash reuse before fills and
     # makes crash recovery deterministic without resubmitting a batch.
     candidates.sort(key=lambda o: o.side == "buy")
+    # Do not open a different position while an exit obligation is outstanding.
+    if exit_due:
+        candidates = [order for order in candidates if order.side == "sell"]
     state["last_bar"] = bar
     atomic_json(state_path, state)
     if execute and candidates:

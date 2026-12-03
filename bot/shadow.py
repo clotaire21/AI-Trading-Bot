@@ -15,7 +15,7 @@ import pandas as pd
 
 from .alpaca import ReadOnlyPaper, SafetyError
 from .config import LIMITS, SYMBOLS
-from .data import align, frames_from_bars
+from .data import align, align_completed, frames_from_bars
 from .risk import account_values
 from .state import append_event, atomic_json, code_hash, load, now
 from .strategies import SHADOW_STRATEGIES, SHADOW_WARMUP, signals
@@ -26,6 +26,7 @@ REPORT_FILE = "shadow-performance.json"
 SHADOW_SCHEMA = 3
 SHADOW_V2_PREDECESSOR = "31e357916a0bbb7df545fc07ff8296952474e5ba5c981ee5d8d17288f7440504"
 SHADOW_CODE_PREDECESSORS = frozenset({
+    "fe529b43c45b02c1c063d26a4b6c7361d5e6055ec595690586e0ffa6752b1139",
     "85e176052881d5cba7272c8fec25eadbd5e921509e7cc8c7bff5c53314a0fb93",
     "dc139bbd700ad0372d7956b564e3d6d99af430648b00c48a9ef76aa5c3cfeb06",
     "3af3da87c60ff8917d39faf7bde49a48204441c32a500b2c8cc7793b801e4774",
@@ -285,10 +286,7 @@ def _shadow_inputs(client):
         raise SafetyError("Broker clock drift")
     raw = client.bars((wall - timedelta(days=45)).isoformat(),
                       (wall - timedelta(minutes=2)).isoformat())
-    frames = align(frames_from_bars(raw))
-    frames = {symbol: frame[frame.index + pd.Timedelta(hours=1) <= pd.Timestamp(wall - timedelta(minutes=2))]
-              for symbol, frame in frames.items()}
-    align(frames)
+    frames = align_completed(frames_from_bars(raw), wall - timedelta(minutes=2))
     return account, frames
 
 

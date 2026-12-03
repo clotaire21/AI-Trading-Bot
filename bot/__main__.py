@@ -122,6 +122,9 @@ def main():
                 "Fixed universe required", "Missing or misaligned cross-symbol bars",
                 "At least 250 aligned sessions required",
                 "No common research timestamps",
+                "No common completed timestamps",
+                "Completed cross-symbol missing-bar threshold exceeded",
+                "Missing recent completed cross-symbol bars",
                 "Research cross-symbol missing-bar threshold exceeded",
             )
             if str(exc) in known:
